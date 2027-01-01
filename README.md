@@ -39,7 +39,7 @@ references, and ECD sequence structure without modifying any data.
 
 | Task | Description | Metric | Size |
 |---|---|---|---|
-| **MEIP** — Museum Exhibition Item Prediction | Given a theme + context objects, pick the best-fitting candidate from 10 options | MRR, Hit@1 | 1,409 queries |
+| **MEIP** — Museum Exhibition Item Prediction | Given a theme + context objects, pick the best-fitting candidate from 10 options | Hit@1 for single choices, MRR for full rankings | 1,409 queries |
 | **TES** — Thematic Exhibition Selection | Rank 50 candidate exhibitions by thematic relevance | NDCG@10, MRR | 283 queries |
 | **ECD** — Exhibition Coherence Discrimination | Identify the coherent sequence from a pair (4 difficulty levels) | PairAcc, Macro | 500 pairs |
 

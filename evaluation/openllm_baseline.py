@@ -55,6 +55,11 @@ from typing import Optional
 
 import openai
 
+if __package__:
+    from .sota_eval import parse_meip_best_id
+else:
+    from sota_eval import parse_meip_best_id
+
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     level=logging.INFO,
@@ -199,24 +204,6 @@ def build_meip_prompt(sample: dict, objects: dict) -> tuple[str, list[str]]:
     return prompt, cand_ids
 
 
-def parse_id_selection(response: str, candidates: list[str]) -> list[str]:
-    resp = (response or "").strip()
-    found = sorted((c for c in candidates if c in resp), key=resp.find)
-    if found:
-        return found + [c for c in candidates if c not in found]
-    nums = re.findall(r"\b(\d+)\b", resp)
-    idx_ranked: list[int] = []
-    for n in nums:
-        idx = int(n) - 1
-        if 0 <= idx < len(candidates) and idx not in idx_ranked:
-            idx_ranked.append(idx)
-    if idx_ranked:
-        result = [candidates[i] for i in idx_ranked]
-        result += [c for c in candidates if c not in result]
-        return result
-    return candidates
-
-
 def mrr_score(gold_id: str, ranked: list[str]) -> float:
     try:
         return 1.0 / (ranked.index(gold_id) + 1)
@@ -234,7 +221,7 @@ def evaluate_meip(
     workers: int = 100,
 ) -> dict:
     log.info(f"MEIP: {len(samples)} samples, {workers} workers")
-    mrr_scores: list[float] = []
+    hits: list[float] = []
     total_latency = 0.0
     usage_agg = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     done = [0]
@@ -248,8 +235,10 @@ def evaluate_meip(
         response, lat, usage = call_llm(client, model, prompt)
         if response is None:
             return None
-        ranked = parse_id_selection(response, cand_ids)
-        return mrr_score(gold_id, ranked), lat, usage
+        best_id = parse_meip_best_id(response, cand_ids)
+        if best_id is None:
+            return None
+        return float(best_id == gold_id), lat, usage
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_one, s): s for s in samples}
@@ -259,23 +248,24 @@ def evaluate_meip(
                 done[0] += 1
                 if res is not None:
                     m, lat, usage = res
-                    mrr_scores.append(m)
+                    hits.append(m)
                     total_latency += lat
                     for k in usage_agg:
                         usage_agg[k] += usage.get(k, 0)
                 if done[0] % 100 == 0:
-                    cur = sum(mrr_scores) / len(mrr_scores) if mrr_scores else 0
-                    log.info(f"  MEIP {done[0]}/{len(samples)}, MRR={cur:.4f}")
+                    cur = sum(hits) / len(hits) if hits else 0
+                    log.info(f"  MEIP {done[0]}/{len(samples)}, Hit@1={cur:.4f}")
 
-    n = len(mrr_scores)
-    final_mrr = sum(mrr_scores) / n if n else 0.0
-    log.info(f"MEIP done: n={n}, MRR={final_mrr:.4f}")
+    n = len(hits)
+    hit1 = sum(hits) / n if n else 0.0
+    log.info(f"MEIP done: n={n}, Hit@1={hit1:.4f}")
     return {
         "task": "meip",
         "model": model,
         "shot": 0,
         "n_samples": n,
-        "mrr": round(final_mrr, 4),
+        "n_requested": len(samples),
+        "hit@1": round(hit1, 4),
         "total_latency_sec": round(total_latency, 2),
         "avg_latency_sec": round(total_latency / max(n, 1), 3),
         **usage_agg,

@@ -2,7 +2,7 @@
 evaluation/sota_eval.py — ExhibitionBench SOTA Multi-Model Evaluator
 ====================================================================
 Evaluates all SOTA LLMs from diverse families on all three benchmark tasks:
-  - MEIP  (Museum Exhibition Item Prediction) — single choice from 10, released MRR metric
+  - MEIP  (Museum Exhibition Item Prediction) — single choice from 10, Hit@1
   - TES   (Thematic Exhibition Selection)      — 50-way ranking, NDCG@10 and MRR metrics
   - ECD   (Exhibition Coherence Discrimination) — pairwise, PairAcc metric
 
@@ -712,11 +712,11 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
         if cached:
             if cached["prompt"] != prompt or cached["gold_id"] != gold_id or cached["candidate_ids"] != candidate_ids:
                 raise ValueError(f"Changed MEIP input for {sample_id}. Use a fresh --tag.")
-            ranking = cached["parsed_output"]["ranked_ids"]
-            return (i, mrr(gold_id, ranking), float(ranking[0] == gold_id),
-                    cached["latency_sec"], cached["usage_tokens"])
-        max_tok = 400 if cot else 150
-        response_text, latency, usage = call_llm(model, prompt, max_tokens=max_tok)
+            # Reparse the original answer with the same rules as a fresh run.
+            response_text = cached["raw_response_original"]
+            latency, usage = cached["latency_sec"], cached["usage_tokens"]
+        else:
+            response_text, latency, usage = call_llm(model, prompt, max_tokens=400 if cot else 150)
         if response_text is None:
             if raw_logger:
                 raw_logger.write(
@@ -746,7 +746,7 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
                 response_text = cot_answer
         best_id = parse_meip_best_id(response_text, candidate_ids)
         if not best_id:
-            if raw_logger:
+            if raw_logger and not cached:
                 raw_logger.write(
                     {
                         "event": "sample",
@@ -764,10 +764,8 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
                     }
                 )
             return None
-        ranked = [best_id] + [x for x in candidate_ids if x != best_id]
-        score = mrr(gold_id, ranked)
-        hit1 = 1.0 if ranked and ranked[0] == gold_id else 0.0
-        if raw_logger:
+        hit1 = float(best_id == gold_id)
+        if raw_logger and not cached:
             raw_logger.write(
                 {
                     "event": "sample",
@@ -779,62 +777,51 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
                     "prompt": prompt,
                     "raw_response_original": raw_response_original,
                     "parsed_response": response_text,
-                    "parsed_output": {"ranked_ids": ranked},
-                    "metrics": {"mrr": score, "hit@1": hit1},
+                    "parsed_output": {"best_id": best_id},
+                    "metrics": {"hit@1": hit1},
                     "latency_sec": latency,
                     "usage_tokens": usage,
                 }
             )
-        return (i, score, hit1, latency, usage)
+        return hit1, latency, usage
 
-    mrr_scores = []
     hit1_scores = []
-    hit3_scores = []
-    hit5_scores = []
     total_latency = 0.0
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_tokens = 0
-    done = 0
-    lock = Lock()
-
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_run_one, (i, s)): i for i, s in enumerate(samples_used)}
-        for fut in as_completed(futs):
-            res = fut.result()
+        for res in ex.map(_run_one, enumerate(samples_used)):
             if res is None:
                 continue
-            _, score, hit1, latency, usage = res
-            with lock:
-                mrr_scores.append(score)
-                hit1_scores.append(hit1)
-                hit3_scores.append(1.0 if score >= (1.0 / 3.0) else 0.0)
-                hit5_scores.append(1.0 if score >= (1.0 / 5.0) else 0.0)
-                total_latency += latency
-                total_prompt_tokens += usage["prompt_tokens"]
-                total_completion_tokens += usage["completion_tokens"]
-                total_tokens += usage["total_tokens"]
-                done += 1
-                if done % 50 == 0:
-                    log.info(f"  MEIP {model}: {done}/{len(samples_used)}, "
-                             f"MRR={sum(mrr_scores)/len(mrr_scores):.4f}")
+            hit1, latency, usage = res
+            hit1_scores.append(hit1)
+            total_latency += latency
+            total_prompt_tokens += usage["prompt_tokens"]
+            total_completion_tokens += usage["completion_tokens"]
+            total_tokens += usage["total_tokens"]
+            if len(hit1_scores) % 50 == 0:
+                log.info(f"  MEIP {model}: {len(hit1_scores)}/{len(samples_used)}, "
+                         f"Hit@1={sum(hit1_scores)/len(hit1_scores):.4f}")
 
-    n = len(mrr_scores)
-    return {
+    n = len(hit1_scores)
+    result = {
         "task": "meip",
         "model": model,
         "shot": shot,
         "n_samples": n,
-        "mrr": round(sum(mrr_scores) / n, 4) if n else 0,
+        "n_requested": len(samples_used),
         "hit@1": round(sum(hit1_scores) / n, 4) if n else 0,
-        "hits@3": round(sum(hit3_scores) / n, 4) if n else 0,
-        "hits@5": round(sum(hit5_scores) / n, 4) if n else 0,
         "total_latency_sec": round(total_latency, 2),
         "avg_latency_sec": round(total_latency / n, 3) if n else 0,
         "total_prompt_tokens": total_prompt_tokens,
         "total_completion_tokens": total_completion_tokens,
         "total_tokens": total_tokens,
     }
+    # Only a binary choice determines the entire ranking from a single answer.
+    if n and all(len(_get_meip_candidate_ids(s)) == 2 for s in samples_used):
+        result["mrr"] = round((1 + sum(hit1_scores) / n) / 2, 4)
+    return result
 
 
 # ── TES Evaluation ────────────────────────────────────────────────────────────
@@ -896,12 +883,14 @@ def build_tes_prompt(sample: dict, cot: bool = False) -> tuple[str, dict[str, st
             )
         else:
             obj_str = "(no sample objects)"
-        cand_lines.append(f"  [{anon_id}] {obj_str}")
+        cand_lines.append(obj_str)
+    if len(set(cand_lines)) != len(cand_lines):
+        log.warning("TES %s includes identical candidate descriptions.", sample.get("id"))
     template = TES_COT_TEMPLATE if cot else TES_TEMPLATE
     prompt = template.format(
         theme=theme,
         description=desc[:300],
-        candidates="\n".join(cand_lines),
+        candidates="\n".join(f"  [{key}] {line}" for key, line in zip(anon_to_real, cand_lines)),
     )
     return prompt, anon_to_real
 
@@ -1153,6 +1142,11 @@ def evaluate_ecd(model: str, samples: list[dict], objects: dict[str, dict],
     rng = random.Random(42)
     samples_used = samples[:max_samples]
 
+    identical = sum(format_seq(s["positive"]["items"]) == format_seq(s["negative"]["items"])
+                    for s in samples_used if s.get("positive", {}).get("items") and s.get("negative", {}).get("items"))
+    if identical:
+        log.warning(f"ECD includes {identical} pairs with identical displayed sequences.")
+
     # Pre-assign A/B for each sample deterministically
     assignments = [rng.random() > 0.5 for _ in samples_used]
 
@@ -1298,6 +1292,7 @@ def evaluate_ecd(model: str, samples: list[dict], objects: dict[str, dict],
         "model": model,
         "shot": shot,
         "n_samples": sum(level_total.values()),
+        "n_identical_pairs": identical,
         "total_latency_sec": round(total_latency, 2),
         "avg_latency_sec": round(total_latency / n_calls, 3) if n_calls else 0,
         "total_prompt_tokens": total_prompt_tokens,
@@ -1343,29 +1338,38 @@ def run_evaluation(
         suffix_parts.append(tag)
     suffix = "".join(f"_{part}" for part in suffix_parts)
     out_path = RESULTS / f"{task}_{normalized_model}_shot{shot}{suffix}.json"
+    raw_path = RAW_RESPONSES / out_path.with_suffix(".jsonl").name
 
     if resume and task != "meip":
         raise ValueError("--resume is supported for MEIP only")
+    if resume and out_path.exists() and not raw_path.is_file():
+        raise FileExistsError(f"No raw log for {out_path}. Use a fresh --tag for a new run.")
+    obj_path = find_data_file("objects")
+    task_path = meip_data if task == "meip" and meip_data else find_data_file(f"{task}_samples")
+    if not obj_path or not task_path:
+        log.error(f"Missing objects or {task} samples")
+        return None
+    data_fingerprint = {
+        "objects_path": os.path.relpath(obj_path, BASE),
+        "objects_sha256": _file_sha256(obj_path),
+        "task_data_path": os.path.relpath(task_path, BASE),
+        "task_data_sha256": _file_sha256(task_path),
+    }
+    run_inputs = dict(max_samples=max_samples, cot=cot, data_fingerprint=data_fingerprint)
     if out_path.exists() and not (force or resume):
-        log.info(f"Already exists: {out_path}, skipping (use --force to rerun)")
-        with open(out_path) as f:
-            return json.load(f)
+        previous = json.loads(out_path.read_text(encoding="utf-8"))
+        meta = previous.get("run_meta", {})
+        if previous.get("model") != model or any(meta.get(k) != v for k, v in run_inputs.items()):
+            raise FileExistsError(f"Different evaluation settings or data in {out_path}. Use a fresh --tag.")
+        if save_raw and not (meta.get("save_raw") and raw_path.is_file()):
+            raise FileExistsError(f"No raw log for {out_path}. Use a fresh --tag with --save-raw.")
+        log.info(f"Reusing {out_path}")
+        return previous
 
     log.info(f"Running {task} evaluation with {model} (shot={shot}, max={max_samples})")
-
-    # Load objects
-    obj_path = find_data_file("objects")
-    if not obj_path:
-        log.error("No objects file found!")
-        return None
+    samples = load_jsonl(task_path)
     objects = load_objects(obj_path)
-    data_fingerprint = {
-        "objects_path": str(obj_path.relative_to(BASE)),
-        "objects_sha256": _file_sha256(obj_path),
-    }
-
     raw_logger: Optional[JsonlRawLogger] = None
-    raw_path = RAW_RESPONSES / f"{task}_{normalized_model}_shot{shot}{suffix}.jsonl"
     if save_raw and raw_path.exists() and not (force or resume):
         raise FileExistsError(f"{raw_path} already exists. Use --resume for MEIP or a fresh --tag.")
     resume_cache = _load_cached_results(raw_path) if resume else None
@@ -1387,13 +1391,6 @@ def run_evaluation(
 
     try:
         if task == "meip":
-            meip_path = meip_data if meip_data else find_data_file("meip_samples")
-            if not meip_path:
-                log.error("No MEIP samples found!")
-                return None
-            samples = load_jsonl(meip_path)
-            data_fingerprint["task_data_path"] = os.path.relpath(meip_path, BASE)
-            data_fingerprint["task_data_sha256"] = _file_sha256(meip_path)
             result = evaluate_meip(
                 model,
                 samples,
@@ -1407,13 +1404,6 @@ def run_evaluation(
             )
 
         elif task == "tes":
-            tes_path = find_data_file("tes_samples")
-            if not tes_path:
-                log.error("No TES samples found!")
-                return None
-            samples = load_jsonl(tes_path)
-            data_fingerprint["task_data_path"] = str(tes_path.relative_to(BASE))
-            data_fingerprint["task_data_sha256"] = _file_sha256(tes_path)
             result = evaluate_tes(
                 model,
                 samples,
@@ -1425,13 +1415,6 @@ def run_evaluation(
             )
 
         elif task == "ecd":
-            ecd_path = find_data_file("ecd_samples")
-            if not ecd_path:
-                log.error("No ECD samples found!")
-                return None
-            samples = load_jsonl(ecd_path)
-            data_fingerprint["task_data_path"] = str(ecd_path.relative_to(BASE))
-            data_fingerprint["task_data_sha256"] = _file_sha256(ecd_path)
             result = evaluate_ecd(
                 model,
                 samples,
@@ -1451,11 +1434,10 @@ def run_evaluation(
             "api_base_internal": INTERNAL_API_BASE,
             "api_base_xty": XTY_API_BASE,
             "workers": workers,
-            "cot": cot,
+            **run_inputs,
             "save_raw": save_raw or resume,
             "tes_noleak": tes_noleak,
             "tag": tag,
-            "data_fingerprint": data_fingerprint,
             "timestamp": time.time(),
         }
         with open(out_path, "w") as f:
@@ -1551,6 +1533,8 @@ def main():
         # Load all existing results and print summary
         all_results = []
         for p in RESULTS.glob("*.json"):
+            if args.tag and not p.stem.endswith(f"_{args.tag}"):
+                continue
             with open(p) as f:
                 try:
                     data = json.load(f)
@@ -1603,14 +1587,13 @@ def main():
     log.info(f"Tasks:  {tasks}")
 
     # Auto-add cot tag if --cot is specified
-    cot_tag = "cot" if args.cot else ""
+    effective_tag = args.tag or ("cot" if args.cot else "")
     auto_save_raw = args.save_raw or (args.tag == "fullrun")
 
     all_results = []
     for shot in shots:
         for model in models:
             for task in tasks:
-                effective_tag = args.tag or cot_tag
                 result = run_evaluation(
                     task=task,
                     model=model,
@@ -1631,8 +1614,12 @@ def main():
     if all_results:
         print_summary_table(all_results)
 
-        # Save aggregated summary (use last shot value if multiple shots given)
-        summary_path = RESULTS / f"summary_shot{shots[-1]}.json"
+        suffix = f"_{effective_tag}" if effective_tag else ""
+        shot_label = "_".join(map(str, shots))
+        summary_path = RESULTS / f"summary_shot{shot_label}{suffix}.json"
+        if summary_path.exists() and not (args.force or (args.resume and effective_tag)):
+            log.info(f"Keeping existing summary {summary_path}. Use a fresh --tag to save another.")
+            return
         with open(summary_path, "w") as f:
             json.dump(all_results, f, indent=2)
         log.info(f"Summary saved to {summary_path}")

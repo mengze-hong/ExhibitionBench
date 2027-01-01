@@ -253,19 +253,25 @@ def evaluate_meip(gold_path: Path, pred_path: Path) -> dict[str, float]:
             p = json.loads(line)
             if p.get("status", "ok") != "ok":
                 continue
-            pred_map[p["id"]] = p["ranked_ids"]
+            pred_map[p["id"]] = p.get("ranked_ids", [])
 
-    per_sample = []
-    matched = 0
+    top1 = []
+    rankings = []
     for sid, gold in gold_map.items():
-        if sid not in pred_map:
+        candidates = gold.get("candidates") or gold.get("candidate_ids", [])
+        ids = [c["id"] if isinstance(c, dict) else c for c in candidates]
+        ranked = pred_map.get(sid)
+        if not isinstance(ranked, list) or not ranked or ranked[0] not in ids:
             continue
-        matched += 1
-        metrics = compute_meip_metrics(pred_map[sid], gold["gold_id"])
-        per_sample.append(metrics)
+        top1.append(float(ranked[0] == gold["gold_id"]))
+        if len(ranked) == len(ids) and all(i in ranked for i in ids):
+            rankings.append(compute_meip_metrics(ranked, gold["gold_id"]))
 
-    log.info(f"评测: {matched}/{len(gold_map)} 样本匹配")
-    agg = aggregate_metrics(per_sample)
+    agg = aggregate_metrics(rankings)
+    if top1:
+        agg["Acc@1"] = float(np.mean(top1))
+    agg.update(n_gold=len(gold_map), n_top1=len(top1), n_ranked=len(rankings))
+    log.info(f"有效首选 {len(top1)}/{len(gold_map)}，完整排序 {len(rankings)}/{len(gold_map)}")
 
     # 随机基线参考
     first = list(gold_map.values())[0] if gold_map else {}
@@ -311,7 +317,7 @@ def main():
         results = evaluate_meip(base / args.gold, base / args.pred)
         print("\n=== MEIP 评测结果 ===")
         for metric, val in sorted(results.items()):
-            print(f"  {metric:10s}: {val:.4f}")
+            print(f"  {metric:10s}: {val}" if metric.startswith("n_") else f"  {metric:10s}: {val:.4f}")
     else:
         parser.print_help()
 

@@ -253,13 +253,20 @@ def main():
         out_path.parent.mkdir(parents=True, exist_ok=True)
         done_ids = set()
         if out_path.exists():
+            candidates = {s["id"]: [c["id"] for c in meip_candidates(s, objects)] for s in samples}
             with open(out_path, encoding="utf-8") as f:
                 for line in f:
                     if not line.strip():
                         continue
                     row = json.loads(line)
-                    if row.get("status", "ok") == "ok":
+                    ids = candidates.get(row["id"])
+                    if not ids or row.get("status", "ok") != "ok":
+                        continue
+                    ranked = row.get("ranked_ids")
+                    if isinstance(ranked, list) and len(ranked) == len(ids) and all(i in ranked for i in ids):
                         done_ids.add(row["id"])
+                    else:
+                        done_ids.discard(row["id"])
 
         with open(out_path, "a", encoding="utf-8") as out:
             for sample in tqdm(samples, desc=f"RAG+KG MEIP [{args.model}]"):
