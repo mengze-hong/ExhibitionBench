@@ -31,6 +31,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -266,10 +267,10 @@ def find_data_file(name: str) -> Optional[Path]:
 class JsonlRawLogger:
     """Thread-safe JSONL logger for per-sample raw traces."""
 
-    def __init__(self, path: Path, run_meta: dict[str, Any]):
+    def __init__(self, path: Path, run_meta: dict[str, Any], *, resume=False):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self._fh = open(path, "w", encoding="utf-8")
+        self._fh = open(path, "a" if resume else "w", encoding="utf-8", buffering=1)
         self._lock = Lock()
         self.write(
             {
@@ -421,7 +422,6 @@ def parse_selection(response: str, candidates: list[str]) -> list[str]:
         return ranked + [c for c in candidates if c not in ranked]
 
     # Try to find first number mentioned
-    import re
     nums = re.findall(r'\b(\d+)\b', resp)
     idx_ranked = []
     for n in nums:
@@ -440,15 +440,13 @@ def parse_meip_best_id(response: str, candidate_ids: list[str]) -> Optional[str]
     text = (response or "").strip()
     if not text:
         return None
-    for cid in candidate_ids:
-        if cid in text:
-            return cid
-    import re
-    nums = re.findall(r"\b(\d+)\b", text)
-    for n in nums:
-        idx = int(n) - 1
-        if 0 <= idx < len(candidate_ids):
-            return candidate_ids[idx]
+    matches = [cid for cid in candidate_ids
+               if re.search(r"(?<![\w-])" + re.escape(cid) + r"(?![\w-])", text)]
+    if matches:
+        return matches[0] if len(matches) == 1 else None
+    number = re.fullmatch(r"(?:ANSWER:\s*)?\[?(\d+)\]?\.?", text, re.IGNORECASE)
+    if number and 1 <= int(number[1]) <= len(candidate_ids):
+        return candidate_ids[int(number[1]) - 1]
     return None
 
 
@@ -463,7 +461,6 @@ def parse_tes_ranked_ids(response: str, anon_candidate_ids: list[str]) -> Option
     if ranked:
         ranked += [x for x in anon_candidate_ids if x not in ranked]
         return ranked
-    import re
     nums = re.findall(r"\b(\d+)\b", text)
     idx_ranked = []
     for n in nums:
@@ -660,25 +657,29 @@ def _get_meip_candidate_ids(sample: dict) -> list[str]:
 
 
 def _load_cached_results(raw_path: Path) -> dict:
-    """Load previously successful results from raw_responses jsonl. Returns {sample_id: {mrr, hit1, latency, usage}}."""
+    """Read successful MEIP responses before opening the log for append."""
     cache = {}
-    if not raw_path or not raw_path.exists():
+    if not raw_path.exists():
         return cache
-    with open(raw_path, errors='ignore') as f:
-        for line in f:
+    with raw_path.open("rb") as stream:
+        for line in stream:
             try:
-                d = json.loads(line)
-                if d.get('event') == 'sample' and d.get('status') == 'ok':
-                    sid = d['sample_id']
-                    metrics = d.get('metrics', {})
-                    cache[sid] = {
-                        'mrr': metrics.get('mrr', 0),
-                        'hit1': metrics.get('hit@1', 0),
-                        'latency': d.get('latency_sec', 0),
-                        'usage': d.get('usage_tokens', {}),
-                    }
-            except:
-                pass
+                row = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if line.endswith(b"\n"):
+                    raise
+                # A crash interrupted the final write. Preserve the original log.
+                backup = raw_path.with_suffix(f".{time.time_ns()}.partial")
+                raw_path.rename(backup)
+                raw_path.write_bytes(backup.read_bytes()[:-len(line)])
+                log.warning("Incomplete final record. Original saved at %s", backup)
+                break
+            if row.get("task") == "meip" and row.get("status") == "ok":
+                cache[row["sample_id"]] = row
+            if not line.endswith(b"\n"):
+                with raw_path.open("ab") as out:
+                    out.write(b"\n")
+                break
     return cache
 
 
@@ -692,10 +693,6 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
     def _run_one(item):
         i, sample = item
         sample_id = sample.get("id", f"meip_{i:06d}")
-        # Resume: skip if already have cached result
-        if resume_cache and sample_id in resume_cache:
-            cached = resume_cache[sample_id]
-            return (i, cached['mrr'], cached['hit1'], cached['latency'], cached['usage'])
         gold_id = sample.get("gold_id", "")
         candidate_ids = _get_meip_candidate_ids(sample)
         if not gold_id or not candidate_ids:
@@ -711,6 +708,13 @@ def evaluate_meip(model: str, samples: list[dict], objects: dict[str, dict],
                 )
             return None
         prompt = build_meip_prompt(sample, objects, shot=shot, cot=cot)
+        cached = (resume_cache or {}).get(sample_id)
+        if cached:
+            if cached["prompt"] != prompt or cached["gold_id"] != gold_id or cached["candidate_ids"] != candidate_ids:
+                raise ValueError(f"Changed MEIP input for {sample_id}. Use a fresh --tag.")
+            ranking = cached["parsed_output"]["ranked_ids"]
+            return (i, mrr(gold_id, ranking), float(ranking[0] == gold_id),
+                    cached["latency_sec"], cached["usage_tokens"])
         max_tok = 400 if cot else 150
         response_text, latency, usage = call_llm(model, prompt, max_tokens=max_tok)
         if response_text is None:
@@ -1212,11 +1216,9 @@ def evaluate_ecd(model: str, samples: list[dict], objects: dict[str, dict],
                 if line.upper().startswith("ANSWER:"):
                     response_text = line.split(":", 1)[1].strip()
                     break
-        resp_upper = (response_text or "").strip().upper()
-        if resp_upper.startswith("A"):
-            predicted = "A"
-        elif resp_upper.startswith("B"):
-            predicted = "B"
+        choice = re.match(r"^\s*(?:ANSWER:\s*)?([AB])\b", response_text, re.IGNORECASE)
+        if choice:
+            predicted = choice[1].upper()
         else:
             if raw_logger:
                 raw_logger.write(
@@ -1307,13 +1309,12 @@ def evaluate_ecd(model: str, samples: list[dict], objects: dict[str, dict],
     for lv in levels:
         if level_total[lv] > 0:
             acc = level_correct[lv] / level_total[lv]
+            pair_accs.append(acc)
         else:
             acc = 0.0
         result[f"pairaccc_{lv}"] = round(acc, 4)
-        pair_accs.append(acc)
 
-    valid_accs = [a for a in pair_accs if a > 0]
-    result["macro_pairaccc"] = round(sum(valid_accs) / len(valid_accs) if valid_accs else 0, 4)
+    result["macro_pairaccc"] = round(sum(pair_accs) / len(pair_accs) if pair_accs else 0, 4)
     return result
 
 
@@ -1343,7 +1344,9 @@ def run_evaluation(
     suffix = "".join(f"_{part}" for part in suffix_parts)
     out_path = RESULTS / f"{task}_{normalized_model}_shot{shot}{suffix}.json"
 
-    if out_path.exists() and not force:
+    if resume and task != "meip":
+        raise ValueError("--resume is supported for MEIP only")
+    if out_path.exists() and not (force or resume):
         log.info(f"Already exists: {out_path}, skipping (use --force to rerun)")
         with open(out_path) as f:
             return json.load(f)
@@ -1363,9 +1366,13 @@ def run_evaluation(
 
     raw_logger: Optional[JsonlRawLogger] = None
     raw_path = RAW_RESPONSES / f"{task}_{normalized_model}_shot{shot}{suffix}.jsonl"
-    if save_raw:
+    if save_raw and raw_path.exists() and not (force or resume):
+        raise FileExistsError(f"{raw_path} already exists. Use --resume for MEIP or a fresh --tag.")
+    resume_cache = _load_cached_results(raw_path) if resume else None
+    if save_raw or resume:
         raw_logger = JsonlRawLogger(
             raw_path,
+            resume=resume,
             run_meta={
                 "task": task,
                 "model": model,
@@ -1376,12 +1383,6 @@ def run_evaluation(
             },
         )
 
-    # Load resume cache if --resume
-    resume_cache = None
-    if resume and raw_path.exists():
-        resume_cache = _load_cached_results(raw_path)
-        log.info(f"Resume mode: loaded {len(resume_cache)} cached results from {raw_path.name}")
-
     result = None
 
     try:
@@ -1391,7 +1392,7 @@ def run_evaluation(
                 log.error("No MEIP samples found!")
                 return None
             samples = load_jsonl(meip_path)
-            data_fingerprint["task_data_path"] = str(meip_path.relative_to(BASE))
+            data_fingerprint["task_data_path"] = os.path.relpath(meip_path, BASE)
             data_fingerprint["task_data_sha256"] = _file_sha256(meip_path)
             result = evaluate_meip(
                 model,
@@ -1451,7 +1452,7 @@ def run_evaluation(
             "api_base_xty": XTY_API_BASE,
             "workers": workers,
             "cot": cot,
-            "save_raw": save_raw,
+            "save_raw": save_raw or resume,
             "tes_noleak": tes_noleak,
             "tag": tag,
             "data_fingerprint": data_fingerprint,
@@ -1528,7 +1529,7 @@ def main():
     parser.add_argument("--force", action="store_true",
                         help="Re-run even if results file exists")
     parser.add_argument("--resume", action="store_true",
-                        help="Resume: only run samples that failed/missing in previous run (reads raw_responses)")
+                        help="Resume MEIP from its raw log and retry failed or missing samples")
     parser.add_argument("--summary", action="store_true",
                         help="Print summary of existing results")
     parser.add_argument("--meip-data", type=str, default=None,
@@ -1592,6 +1593,9 @@ def main():
                 tasks.append(part)
     if not tasks:
         tasks = ["meip", "tes", "ecd"]
+
+    if args.resume and tasks != ["meip"]:
+        parser.error("--resume requires --task meip")
 
     shots = args.shot  # now a list, e.g. [0] or [1, 3]
     log.info(f"Evaluating {len(models)} model(s) on {len(tasks)} task(s), shots={shots}")

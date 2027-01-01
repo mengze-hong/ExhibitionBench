@@ -26,7 +26,6 @@ import re
 import time
 import argparse
 import logging
-import random
 import os
 from pathlib import Path
 
@@ -200,15 +199,12 @@ def run_meip_rag_kg(client: OpenAI, sample: dict, kg: dict,
         if not arr_match:
             raise ValueError(f"No JSON array in: {raw[:200]}")
         ranked_ids = [str(x) for x in json.loads(arr_match.group())]
-        ranked_ids = [r for r in ranked_ids if r in candidate_ids]
-        missing = [cid for cid in candidate_ids if cid not in ranked_ids]
-        ranked_ids += missing
+        if sorted(ranked_ids) != sorted(candidate_ids):
+            raise ValueError("Expected every candidate exactly once")
         return {"id": sample["id"], "ranked_ids": ranked_ids, "status": "ok"}
     except Exception as e:
         log.warning(f"[{sample['id']}] 失败: {e}")
-        fallback = candidate_ids[:]
-        random.shuffle(fallback)
-        return {"id": sample["id"], "ranked_ids": fallback, "status": f"error: {e}"}
+        return {"id": sample["id"], "ranked_ids": [], "status": f"error: {e}"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -259,10 +255,11 @@ def main():
         if out_path.exists():
             with open(out_path, encoding="utf-8") as f:
                 for line in f:
-                    try:
-                        done_ids.add(json.loads(line)["id"])
-                    except Exception:
-                        pass
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if row.get("status", "ok") == "ok":
+                        done_ids.add(row["id"])
 
         with open(out_path, "a", encoding="utf-8") as out:
             for sample in tqdm(samples, desc=f"RAG+KG MEIP [{args.model}]"):

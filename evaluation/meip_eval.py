@@ -40,7 +40,6 @@ pred 格式：每行 {"id": "meip_001", "ranked_ids": ["obj_gold", "obj_neg2", .
 
 from __future__ import annotations
 import json
-import math
 import random
 import argparse
 import logging
@@ -252,6 +251,8 @@ def evaluate_meip(gold_path: Path, pred_path: Path) -> dict[str, float]:
     with open(pred_path, encoding="utf-8") as f:
         for line in f:
             p = json.loads(line)
+            if p.get("status", "ok") != "ok":
+                continue
             pred_map[p["id"]] = p["ranked_ids"]
 
     per_sample = []
